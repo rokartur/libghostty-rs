@@ -6,6 +6,9 @@ use std::process::Command;
 const GHOSTTY_REPO: &str = "https://github.com/ghostty-org/ghostty.git";
 // vt-1.0.2, pinned by commit so tag changes cannot alter the source.
 const GHOSTTY_COMMIT: &str = "573c4a21e02311ae87844af26b6a7a179f82858e";
+/// Written to the clone's stamp once the patches below are applied, so an
+/// unpatched clone from an earlier build is fetched again.
+const GHOSTTY_STAMP: &str = "573c4a21e02311ae87844af26b6a7a179f82858e+vs16";
 
 /// File name of the static archive on Windows. Ghostty installs it under this
 /// name for every Windows ABI so it does not collide with `ghostty-vt.lib`,
@@ -256,8 +259,9 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
     // Pass -Dtarget only for non-iOS cross targets; native builds let zig
     // auto-detect the host. iOS builds run host-native inside the xcframework
     // emit, so they must not pass -Dtarget or a global --sysroot.
-    if target != host && ios_platform.is_none() {
-        let zig_target = zig_target(target);
+    if ios_platform.is_none()
+        && let Some(zig_target) = explicit_zig_target(target, &host)
+    {
         build.arg(format!("-Dtarget={zig_target}"));
     }
 
@@ -324,6 +328,8 @@ fn build_vendored(link_mode: LinkMode, target: &str) {
 fn emit_static_link_lib(target: &str) {
     if target.contains("windows") {
         println!("cargo:rustc-link-lib=static:+verbatim={WINDOWS_STATIC_LIB_FILE}");
+        // Zig's std calls Rtl* and Nt* functions that only ntdll exports.
+        println!("cargo:rustc-link-lib=dylib=ntdll");
     } else {
         println!("cargo:rustc-link-lib=static=ghostty-vt");
     }
@@ -442,7 +448,7 @@ fn fetch_ghostty(out_dir: &Path) -> PathBuf {
     // Skip fetch if we already have the right commit.
     if stamp.exists()
         && let Ok(existing) = std::fs::read_to_string(&stamp)
-        && existing.trim() == GHOSTTY_COMMIT
+        && existing.trim() == GHOSTTY_STAMP
     {
         return src_dir;
     }
@@ -474,10 +480,29 @@ fn fetch_ghostty(out_dir: &Path) -> PathBuf {
         .arg(GHOSTTY_COMMIT)
         .current_dir(&src_dir);
     run(checkout, "git checkout ghostty commit");
+    keep_variation_selectors_after_modifier_bases(&src_dir);
 
-    std::fs::write(&stamp, GHOSTTY_COMMIT).unwrap_or_else(|e| panic!("failed to write stamp: {e}"));
+    std::fs::write(&stamp, GHOSTTY_STAMP).unwrap_or_else(|e| panic!("failed to write stamp: {e}"));
 
     src_dir
+}
+
+/// Ghostty vt-1.0.2 drops VS16 after an emoji modifier base (U+270C, U+1F44D)
+/// outside mode 2027, as uucode gives those `emoji_modifier_base` rather than
+/// `extended_pictographic`; xterm.js keeps it, so copied text keeps it.
+fn keep_variation_selectors_after_modifier_bases(source: &Path) {
+    let file = source.join("src/terminal/Terminal.zig");
+    let zig = std::fs::read_to_string(&file)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+    let check = "const emoji = prev_props.grapheme_break == .extended_pictographic;";
+    assert_eq!(
+        zig.matches(check).count(),
+        1,
+        "Terminal.zig changed: revisit the VS16 patch"
+    );
+    let fixed = "const emoji = prev_props.grapheme_break == .extended_pictographic or prev_props.grapheme_break == .emoji_modifier_base;";
+    std::fs::write(&file, zig.replace(check, fixed))
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", file.display()));
 }
 
 fn run(mut command: Command, context: &str) {
@@ -574,6 +599,22 @@ fn copy_dir_all(src: &Path, dst: &Path) {
                 .unwrap_or_else(|error| panic!("failed to copy {}: {error}", from.display()));
         }
     }
+}
+
+/// The `-Dtarget` to pass, or `None` to let Zig build for the host.
+///
+/// Zig cannot compile the bundled C++ (simdutf, highway) against a cross MSVC
+/// SDK, so an MSVC cross build from a non-Windows host builds the GNU archive,
+/// which lld-link takes (Microsoft link.exe rejects its COMDATs, LNK1143).
+fn explicit_zig_target(target: &str, host: &str) -> Option<String> {
+    if target == host {
+        return None;
+    }
+    if target.ends_with("windows-msvc") && !host.contains("windows") {
+        let arch = target.split('-').next().expect("TARGET has an arch");
+        return Some(format!("{arch}-windows-gnu"));
+    }
+    Some(zig_target(target))
 }
 
 fn zig_target(target: &str) -> String {
